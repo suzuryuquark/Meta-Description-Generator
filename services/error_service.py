@@ -1,62 +1,58 @@
-import traceback
+import logging
+from dataclasses import dataclass
 
-import flet as ft
+from models.gemini_errors import GeminiAPIError, GeminiBlockedError, GeminiServiceError
+from services.fetch_errors import WebsiteFetchError
+from services.storage_service import HistoryStorageError, SettingsStorageError
+
+logger = logging.getLogger(__name__)
 
 
-class ErrorService:
-    def __init__(self, page: ft.Page):
-        self.page = page
+@dataclass(frozen=True)
+class ErrorNotice:
+    message: str
+    diagnostic_code: str
+    title: str = "処理に失敗しました"
+    stop_batch: bool = False
+    retryable: bool = False
+    status_code: int | None = None
 
-    async def handle_exception(self, ex: Exception, context: str = ""):
-        """
-        統一的なエラーハンドリングを行います。
-        429 (Quota) などの特定のエラーはダイアログで通知し、
-        それ以外はスナックバーや結果エリアでの表示を想定した処理を行います。
-        """
-        err_msg = str(ex)
-        print(f"Error in {context}: {err_msg}")
-        traceback.print_exc()
 
-        dialog: ft.AlertDialog
-        if "429" in err_msg or "quota" in err_msg.lower():
-            # Critical Quota Error
-            dialog = ft.AlertDialog(
-                title=ft.Text("クォータ制限に達しました"),
-                content=ft.Text(
-                    f"{context}中にAI APIの利用制限（クォータ）に達しました。しばらく時間をおいてから再試行するか、APIプランを確認してください。"
-                ),
-                actions=[ft.TextButton("閉じる", on_click=lambda _: self.page.close(dialog))],
-            )
-            self.page.open(dialog)
-            return True  # Indicates critical error handled
+def describe_error(exc: Exception) -> ErrorNotice:
+    """Only application-authored boundary errors may supply display text."""
+    if isinstance(exc, GeminiServiceError):
+        title = "AI処理に失敗しました"
+        if isinstance(exc, GeminiAPIError):
+            if exc.status_code == 429:
+                title = "クォータ制限に達しました"
+            elif exc.retryable:
+                title = "サービスが一時的に利用不可"
+        elif isinstance(exc, GeminiBlockedError):
+            title = "AIによる生成制限"
+        return ErrorNotice(
+            str(exc), exc.diagnostic_code, title, exc.stop_batch, exc.retryable, exc.status_code
+        )
+    if isinstance(exc, WebsiteFetchError):
+        return ErrorNotice(str(exc), "WEB_FETCH_FAILURE")
+    if isinstance(exc, HistoryStorageError):
+        return ErrorNotice(str(exc), "HISTORY_FAILURE")
+    if isinstance(exc, SettingsStorageError):
+        return ErrorNotice(str(exc), "SETTINGS_FAILURE")
+    return ErrorNotice(
+        "処理に失敗しました。設定や接続状態、保存先を確認して再度お試しください。",
+        "UNEXPECTED_FAILURE",
+    )
 
-        elif "503" in err_msg or "service unavailable" in err_msg.lower():
-            # Service Temporary Unavailable
-            dialog = ft.AlertDialog(
-                title=ft.Text("サービスが一時的に利用不可"),
-                content=ft.Text(
-                    "AIサービスが一時的に混み合っているか、メンテナンス中です。数分待ってから再度お試しください。"
-                ),
-                actions=[ft.TextButton("閉じる", on_click=lambda _: self.page.close(dialog))],
-            )
-            self.page.open(dialog)
-            return True
 
-        elif (
-            "制限されました" in err_msg
-            or "ブロックされました" in err_msg
-            or "finish_reason" in err_msg
-        ):
-            # Safety Filter or Content Block
-            dialog = ft.AlertDialog(
-                title=ft.Text("AIによる生成制限"),
-                content=ft.Text(
-                    f"{context}中にAIのガイドラインやポリシーにより生成が制限されました。指示文の内容を見直すか、別のURLでお試しください。\n\n詳細: {err_msg}"
-                ),
-                actions=[ft.TextButton("閉じる", on_click=lambda _: self.page.close(dialog))],
-            )
-            self.page.open(dialog)
-            return True
+def user_error_message(exc: Exception) -> str:
+    return describe_error(exc).message
 
-        # Generic Error Handling (could be displayed via show_error helper in views)
-        return False  # Indicates generic error, view should handle UI display
+
+def record_error(notice: ErrorNotice) -> None:
+    # Do not log message, context, URLs, exception repr, traceback or exc_info.
+    logger.warning(
+        "operation_failed code=%s http_status=%s retryable=%s",
+        notice.diagnostic_code,
+        notice.status_code,
+        notice.retryable,
+    )

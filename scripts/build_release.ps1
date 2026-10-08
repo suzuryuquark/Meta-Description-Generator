@@ -19,6 +19,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $projectRoot
+$expectedDisplayName = 'AI Meta Description Generator'
 
 $resolvedProject = (Resolve-Path $projectRoot).Path.TrimEnd([IO.Path]::DirectorySeparatorChar)
 $environmentPath = [IO.Path]::GetFullPath((Join-Path $projectRoot $BuildEnvironment))
@@ -58,8 +59,8 @@ $packArguments = @(
     'pack', 'main.py',
     '-n', 'MetaDescriptionGenerator',
     '-i', $iconPath,
-    '--product-name', 'Meta Description Generator',
-    '--file-description', 'Gemini APIを利用したMeta title・description生成ツール',
+    '--product-name', $expectedDisplayName,
+    '--file-description', $expectedDisplayName,
     '--product-version', $Version,
     '--file-version', "$Version.0",
     '--distpath', $DistPath,
@@ -125,6 +126,20 @@ if ($LASTEXITCODE -ne 0) {
     throw 'Release package validation failed.'
 }
 
+$shutdownCheckScript = Join-Path $projectRoot 'scripts\check_packaged_shutdown.ps1'
+& powershell -NoProfile -ExecutionPolicy Bypass -File $shutdownCheckScript `
+    -ExecutablePath $executablePath
+if ($LASTEXITCODE -ne 0) {
+    throw 'Packaged shutdown validation failed.'
+}
+
+$apiKeyStorageCheckScript = Join-Path $projectRoot 'scripts\check_packaged_api_key_storage.ps1'
+& powershell -NoProfile -ExecutionPolicy Bypass -File $apiKeyStorageCheckScript `
+    -ExecutablePath $executablePath
+if ($LASTEXITCODE -ne 0) {
+    throw 'Packaged API-key storage validation failed.'
+}
+
 $versionInfo = (Get-Item -LiteralPath $executablePath).VersionInfo
 if ($versionInfo.ProductVersion -ne $Version) {
     throw "Unexpected ProductVersion: $($versionInfo.ProductVersion)"
@@ -132,9 +147,17 @@ if ($versionInfo.ProductVersion -ne $Version) {
 if ($versionInfo.FileVersion -ne "$Version.0") {
     throw "Unexpected FileVersion: $($versionInfo.FileVersion)"
 }
+if ($versionInfo.ProductName -ne $expectedDisplayName) {
+    throw "Unexpected ProductName: $($versionInfo.ProductName)"
+}
+if ($versionInfo.FileDescription -ne $expectedDisplayName) {
+    throw "Unexpected FileDescription: $($versionInfo.FileDescription)"
+}
 
 $hash = Get-FileHash -LiteralPath $executablePath -Algorithm SHA256
 Write-Host "Optimization profile: $OptimizationProfile"
 Write-Host "ProductVersion: $($versionInfo.ProductVersion)"
 Write-Host "FileVersion: $($versionInfo.FileVersion)"
+Write-Host "ProductName: $($versionInfo.ProductName)"
+Write-Host "FileDescription: $($versionInfo.FileDescription)"
 Write-Host "SHA256: $($hash.Hash)"

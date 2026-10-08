@@ -3,6 +3,7 @@ from __future__ import annotations
 import email.utils
 import ipaddress
 import json
+import math
 import re
 import socket
 import threading
@@ -10,13 +11,27 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from functools import partial
+from html.parser import HTMLParser
+from itertools import islice
+from typing import Any, cast
 from urllib.parse import urljoin, urlsplit
 
 import requests
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag, UnicodeDammit
 
 from models.website import FetchedPage, PageMetadata
+from services.fetch_errors import (
+    ExtractionLimitError,
+    ResponseTooLargeError,
+    UnsupportedContentTypeError,
+    UrlValidationError,
+    WebsiteFetchError,
+)
+from services.fetch_errors import FetchCancelledError as FetchCancelledError
+from services.fetch_errors import FetchDeadlineError as FetchDeadlineError
+from services.isolated_fetch import check_fetch_budget, run_isolated_fetch
+from services.pinned_http_adapter import PinnedHTTPAdapter
 
 MAX_URL_LENGTH = 2_048
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -27,22 +42,6 @@ REMOVABLE_ELEMENT_PATTERN = re.compile(
     r"(?:cookie|consent|privacy[-_ ]?banner|navigation|navbar|footer|sidebar)",
     re.IGNORECASE,
 )
-
-
-class WebsiteFetchError(Exception):
-    """Base class for safe, user-facing website fetch failures."""
-
-
-class UrlValidationError(WebsiteFetchError):
-    """Raised when a URL is malformed or points to a blocked network."""
-
-
-class UnsupportedContentTypeError(WebsiteFetchError):
-    """Raised when a response is not HTML or XHTML."""
-
-
-class ResponseTooLargeError(WebsiteFetchError):
-    """Raised when a response exceeds the configured byte limit."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,14 +77,36 @@ class UrlValidator:
         if any(ord(character) < 32 or ord(character) == 127 for character in candidate):
             raise UrlValidationError("URLに制御文字を含めることはできません")
 
-        parsed = urlsplit(candidate)
+        try:
+            parsed = urlsplit(candidate)
+        except ValueError as exc:
+            raise UrlValidationError("有効なURLを指定してください") from exc
         if parsed.scheme.lower() not in {"http", "https"}:
             raise UrlValidationError("httpまたはhttpsのURLだけを指定できます")
         if parsed.username is not None or parsed.password is not None:
             raise UrlValidationError("認証情報を含むURLは指定できません")
+        try:
+            if parsed.port == 0:
+                raise ValueError("port zero")
+        except ValueError as exc:
+            raise UrlValidationError("有効なポート番号を指定してください") from exc
+
+        # Validate exactly the normalized URL that Requests will consume (including IDNA).
+        try:
+            prepared = requests.PreparedRequest()
+            prepared.prepare_url(candidate, None)
+            candidate = prepared.url or ""
+            parsed = urlsplit(candidate)
+        except (requests.RequestException, ValueError) as exc:
+            raise UrlValidationError("有効なURLを指定してください") from exc
 
         host = (parsed.hostname or "").rstrip(".").lower()
-        if not host or len(host) > 253 or any(character.isspace() for character in host):
+        if (
+            not host
+            or "%" in host
+            or len(host) > 253
+            or any(character.isspace() for character in host)
+        ):
             raise UrlValidationError("有効なホスト名を指定してください")
         if host == "localhost" or host.endswith(".localhost"):
             raise UrlValidationError("ローカルアドレスへのアクセスは許可されていません")
@@ -119,7 +140,8 @@ class UrlValidator:
                     raise UrlValidationError(
                         "ローカル、プライベート、または予約済みアドレスへのアクセスは許可されていません"
                     )
-        return ValidatedUrl(candidate, host, port, resolved)
+        # Keep a trailing dot in the actual authority consistent with Requests/TLS.
+        return ValidatedUrl(candidate, parsed.hostname or host, port, resolved)
 
     def _addresses(self, host: str, port: int) -> Iterable[str]:
         try:
@@ -138,36 +160,180 @@ class UrlValidator:
         return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
 
 
+class _HtmlBudgetParser(HTMLParser):
+    """Reject excessive structure before allocating a BeautifulSoup tree."""
+
+    VOID_TAGS = {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+
+    def __init__(self, maximum_nodes: int, maximum_depth: int) -> None:
+        super().__init__(convert_charrefs=True)
+        self.maximum_nodes = maximum_nodes
+        self.maximum_depth = maximum_depth
+        self.nodes = 0
+        self.stack: list[str] = []
+
+    def _node(self) -> None:
+        self.nodes += 1
+        if self.nodes > self.maximum_nodes:
+            raise ExtractionLimitError("HTMLの要素数が処理上限を超えています")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._node()
+        # HTML permits omitted end tags for adjacent list items and paragraphs.
+        # Stop at their scope boundary so genuinely nested lists remain bounded.
+        scopes = {"li": {"ul", "ol", "menu"}, "p": {"div", "section", "article", "td"}}
+        if tag in scopes:
+            for index in range(len(self.stack) - 1, -1, -1):
+                previous = self.stack[index]
+                if previous == tag:
+                    del self.stack[index:]
+                    break
+                if previous in scopes[tag]:
+                    break
+        if tag not in self.VOID_TAGS:
+            self.stack.append(tag)
+            if len(self.stack) > self.maximum_depth:
+                raise ExtractionLimitError("HTMLの入れ子が処理上限を超えています")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._node()
+
+    def handle_endtag(self, tag: str) -> None:
+        self._node()
+        if tag in self.stack:
+            index = len(self.stack) - 1 - self.stack[::-1].index(tag)
+            del self.stack[index:]
+
+    def handle_data(self, data: str) -> None:
+        self._node()
+
+    def handle_comment(self, data: str) -> None:
+        self._node()
+
+
 class WebsiteContentExtractor:
-    def __init__(self, *, maximum_prompt_tokens: int = MAX_PROMPT_TOKENS) -> None:
+    def __init__(
+        self,
+        *,
+        maximum_prompt_tokens: int = MAX_PROMPT_TOKENS,
+        maximum_nodes: int = 20_000,
+        maximum_depth: int = 128,
+        maximum_content_chars: int = 96_000,
+    ) -> None:
         self.maximum_prompt_tokens = maximum_prompt_tokens
+        self.maximum_nodes = maximum_nodes
+        self.maximum_depth = maximum_depth
+        self.maximum_content_chars = maximum_content_chars
 
     def extract(self, html: bytes, requested_url: str, final_url: str) -> FetchedPage:
-        soup = BeautifulSoup(html, "html.parser")
+        if len(html) > MAX_RESPONSE_BYTES:
+            raise ResponseTooLargeError("Webページのサイズが上限を超えています")
+        decoded = UnicodeDammit(html, is_html=True).unicode_markup
+        if decoded is None:
+            raise WebsiteFetchError("Webページの文字コードを解釈できませんでした")
+        guard = _HtmlBudgetParser(self.maximum_nodes, self.maximum_depth)
+        guard.feed(decoded)
+        guard.close()
+        soup = BeautifulSoup(decoded, "html.parser")
         metadata = self._metadata(soup, final_url)
-
-        for element in soup.find_all(["script", "style", "noscript", "template", "svg"]):
-            element.decompose()
-        for element in soup.find_all(["nav", "footer", "header", "aside", "form", "dialog"]):
-            element.decompose()
-        for element in soup.find_all(self._looks_like_boilerplate):
-            element.decompose()
-
-        root = soup.find("main") or soup.find("article") or soup.body or soup
         content_parts: list[str] = []
         seen: set[str] = set()
-        for element in root.find_all(["h1", "h2", "h3", "p", "li", "th", "td"]):
-            text = self._normalize(element.get_text(" ", strip=True))
-            fingerprint = text.casefold()
-            if text and fingerprint not in seen:
-                seen.add(fingerprint)
+        pending: list[str] = []
+        remaining = self.maximum_content_chars
+        truncated = False
+        blocks = {"h1", "h2", "h3", "p", "li", "th", "td", "div", "section", "article", "br"}
+        excluded = {
+            "script",
+            "style",
+            "noscript",
+            "template",
+            "svg",
+            "nav",
+            "footer",
+            "header",
+            "aside",
+            "form",
+            "dialog",
+        }
+
+        # Remove excluded subtrees before selecting the main/article root.
+        # Iteration also tolerates html.parser's artificial nesting when optional
+        # end tags are omitted; the streaming guard already bounds source structure.
+        candidates: list[Tag] = [soup]
+        while candidates:
+            candidate = candidates.pop()
+            if candidate.name in excluded or self._looks_like_boilerplate(candidate):
+                candidate.decompose()
+            else:
+                candidates.extend(child for child in candidate.children if isinstance(child, Tag))
+        root = soup.find("main") or soup.find("article") or soup.body or soup
+
+        def flush() -> None:
+            text = self._normalize(" ".join(pending))
+            pending.clear()
+            key = text.casefold()
+            if text and key not in seen:
+                seen.add(key)
                 content_parts.append(text)
+
+        def visit(node: Any) -> bool:
+            nonlocal remaining, truncated
+            if isinstance(node, Comment):
+                return False
+            if isinstance(node, NavigableString):
+                # Each text node contributes once, never again through an ancestor.
+                text = str(node).strip()
+                if text:
+                    if len(text) + 1 > remaining:
+                        truncated = True
+                    pending.append(text[: max(0, remaining - 1)])
+                    remaining = max(0, remaining - len(text) - 1)
+                return False
+            if (
+                not isinstance(node, Tag)
+                or node.name in excluded
+                or self._looks_like_boilerplate(node)
+            ):
+                return False
+            if node.name in blocks:
+                flush()
+            return True
+
+        traversal: list[tuple[Any, bool]] = [(root, False)]
+        while traversal:
+            if remaining <= 0:
+                truncated = True
+                break
+            node, leaving = traversal.pop()
+            if leaving:
+                flush()
+            elif visit(node):
+                if node.name in blocks:
+                    traversal.append((node, True))
+                traversal.extend((child, False) for child in reversed(node.contents))
+        flush()
 
         page = FetchedPage(
             requested_url=requested_url,
             final_url=final_url,
             metadata=metadata,
             content="\n".join(content_parts),
+            content_truncated=truncated,
         )
         return page
 
@@ -185,12 +351,14 @@ class WebsiteContentExtractor:
             canonical_url = urljoin(final_url, self._attribute(canonical, "href"))
 
         open_graph: dict[str, str] = {}
-        for meta in soup.find_all("meta"):
+        for meta in soup.find_all("meta", limit=100):
             property_name = self._attribute(meta, "property")
             if property_name.lower().startswith("og:"):
                 content = self._attribute(meta, "content")
                 if content:
-                    open_graph[property_name] = self._bounded(content)
+                    open_graph[property_name[:100]] = self._bounded(content)
+                    if len(open_graph) >= 50:
+                        break
 
         return PageMetadata(
             title=title,
@@ -204,16 +372,20 @@ class WebsiteContentExtractor:
 
     def _structured_data(self, soup: BeautifulSoup) -> tuple[str, ...]:
         summaries: list[str] = []
-        for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        for script in soup.find_all("script", attrs={"type": "application/ld+json"}, limit=20):
             raw = script.string or script.get_text()
+            if len(raw) > 64_000:
+                continue
             try:
                 data = json.loads(raw)
-            except (json.JSONDecodeError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 continue
-            for item in self._json_ld_items(data):
+            for item in islice(self._json_ld_items(data), 100):
                 summary = self._summarize_json_ld(item)
                 if summary and summary not in summaries:
                     summaries.append(summary)
+                    if len(summaries) >= 20:
+                        return tuple(summaries)
         return tuple(summaries[:20])
 
     @staticmethod
@@ -235,9 +407,11 @@ class WebsiteContentExtractor:
         values: list[str] = []
         data_type = item.get("@type")
         if isinstance(data_type, list):
-            values.append(f"type={','.join(str(value) for value in data_type)}")
-        elif data_type:
-            values.append(f"type={data_type}")
+            types = [self._bounded(value) for value in data_type[:6] if isinstance(value, str)]
+            if types:
+                values.append(f"type={','.join(types)}")
+        elif isinstance(data_type, str) and data_type:
+            values.append(f"type={self._bounded(data_type)}")
         for key in (
             "name",
             "headline",
@@ -262,7 +436,7 @@ class WebsiteContentExtractor:
             offer_values = [
                 f"{key}={self._bounded(str(offer[key]))}"
                 for key in ("price", "priceCurrency", "availability")
-                if offer.get(key) is not None
+                if isinstance(offer.get(key), (str, int, float, bool))
             ]
             if offer_values:
                 values.append(f"offer({','.join(offer_values)})")
@@ -270,11 +444,13 @@ class WebsiteContentExtractor:
         if isinstance(main_entity, list):
             questions: list[str] = []
             for entity in main_entity[:10]:
-                if not isinstance(entity, dict) or not entity.get("name"):
+                if not isinstance(entity, dict) or not isinstance(entity.get("name"), str):
                     continue
                 question = self._bounded(str(entity["name"]))
                 accepted_answer = entity.get("acceptedAnswer")
-                if isinstance(accepted_answer, dict) and accepted_answer.get("text"):
+                if isinstance(accepted_answer, dict) and isinstance(
+                    accepted_answer.get("text"), str
+                ):
                     question += f" -> {self._bounded(str(accepted_answer['text']))}"
                 questions.append(question)
             if questions:
@@ -291,7 +467,7 @@ class WebsiteContentExtractor:
     @staticmethod
     def _attribute(tag: Tag, name: str) -> str:
         value = tag.get(name, "")
-        return value.strip() if isinstance(value, str) else ""
+        return value[:MAX_URL_LENGTH].strip() if isinstance(value, str) else ""
 
     @staticmethod
     def _looks_like_boilerplate(tag: Tag) -> bool:
@@ -311,7 +487,7 @@ class WebsiteContentExtractor:
 
     @staticmethod
     def _bounded(value: str, maximum_chars: int = 500) -> str:
-        return WebsiteContentExtractor._normalize(value)[:maximum_chars]
+        return WebsiteContentExtractor._normalize(value[: maximum_chars * 4])[:maximum_chars]
 
 
 class WebsiteFetchService:
@@ -328,7 +504,10 @@ class WebsiteFetchService:
         maximum_redirects: int = 5,
         maximum_attempts: int = 3,
         backoff_factor: float = 0.5,
+        total_timeout: float = 45.0,
     ) -> None:
+        if not math.isfinite(total_timeout) or total_timeout <= 0:
+            raise ValueError("total_timeout must be positive and finite")
         self.validator = validator or UrlValidator()
         self.extractor = extractor or WebsiteContentExtractor()
         self.session = session or requests.Session()
@@ -340,11 +519,39 @@ class WebsiteFetchService:
         self.maximum_redirects = maximum_redirects
         self.maximum_attempts = maximum_attempts
         self.backoff_factor = backoff_factor
+        self.total_timeout = total_timeout
+        self._fetch_lock = threading.Lock()
+        self._adapter: PinnedHTTPAdapter | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_fetch_lock")
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
         self._fetch_lock = threading.Lock()
 
-    def fetch(self, url: str) -> FetchedPage:
-        with self._fetch_lock:
-            return self._fetch(url)
+    def fetch(self, url: str, *, cancel_event: threading.Event | None = None) -> FetchedPage:
+        return cast(FetchedPage, self._run(url, cancel_event, as_text=False))
+
+    def _run(self, url: str, cancel: threading.Event | None, *, as_text: bool) -> Any:
+        deadline = time.monotonic() + self.total_timeout
+        while True:
+            check_fetch_budget(deadline, cancel)
+            if self._fetch_lock.acquire(timeout=min(0.05, max(0.0, deadline - time.monotonic()))):
+                break
+        try:
+            return run_isolated_fetch(partial(self._fetch_result, url, as_text), deadline, cancel)
+        finally:
+            self._fetch_lock.release()
+
+    def _fetch_result(self, url: str, as_text: bool) -> FetchedPage | str:
+        try:
+            page = self._fetch(url)
+            return page.to_prompt_text(self.extractor.maximum_prompt_tokens) if as_text else page
+        finally:
+            self.session.close()
 
     def _fetch(self, url: str) -> FetchedPage:
         requested_url = url.strip()
@@ -368,8 +575,8 @@ class WebsiteFetchService:
             return self.extractor.extract(body, requested_url, current_url)
         raise WebsiteFetchError("リダイレクト回数が上限を超えました")
 
-    def fetch_text(self, url: str) -> str:
-        return self.fetch(url).to_prompt_text(self.extractor.maximum_prompt_tokens)
+    def fetch_text(self, url: str, *, cancel_event: threading.Event | None = None) -> str:
+        return cast(str, self._run(url, cancel_event, as_text=True))
 
     def _request_with_retry(self, url: str) -> requests.Response:
         headers = {
@@ -377,10 +584,20 @@ class WebsiteFetchService:
             "Accept": "text/html,application/xhtml+xml",
         }
         for attempt in range(1, self.maximum_attempts + 1):
-            self.validator.validate(url)
+            validated = self.validator.validate(url)
+            if self._adapter is not None:
+                self._adapter.close()
+            self._adapter = PinnedHTTPAdapter(
+                host=validated.host,
+                port=validated.port,
+                scheme=urlsplit(validated.url).scheme,
+                address=validated.addresses[(attempt - 1) % len(validated.addresses)],
+            )
+            self.session.mount("http://", self._adapter)
+            self.session.mount("https://", self._adapter)
             try:
                 response = self.session.get(
-                    url,
+                    validated.url,
                     headers=headers,
                     timeout=(self.connect_timeout, self.read_timeout),
                     stream=True,

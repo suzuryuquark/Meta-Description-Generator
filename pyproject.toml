@@ -60,9 +60,9 @@ addopts = [
     "--strict-markers",
 ]
 markers = [
-    "gui: Fletウィンドウを起動するスモークテスト",
+    "gui: Fletウィンドウの起動・終了を確認するスモークテスト",
     "integration: 複数コンポーネントを接続する結合テスト",
-    "live_api: 明示実行専用の外部APIテスト",
+    "live_api: --run-live-api と GEMINI_API_KEY の両方を必要とする外部APIテスト",
 ]
 
 [tool.mypy]

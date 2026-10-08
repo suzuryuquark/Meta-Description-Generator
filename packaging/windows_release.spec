@@ -45,8 +45,8 @@ if not flet_executable.is_file():
 update_flet_view_icon(str(flet_executable), str(icon_path))
 version_file = update_flet_view_version_info(
     exe_path=str(flet_executable),
-    product_name="Meta Description Generator",
-    file_description="Gemini APIを利用したMeta title・description生成ツール",
+    product_name="AI Meta Description Generator",
+    file_description="AI Meta Description Generator",
     product_version=options.version,
     file_version=file_version,
     company_name="suzuryuquark",
@@ -57,7 +57,7 @@ a = Analysis(
     [str(project_root / "main.py")],
     pathex=[str(project_root)],
     binaries=[],
-    datas=[],
+    datas=[(str(project_root / "CHANGELOG.md"), ".")],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
