@@ -1,22 +1,29 @@
+import multiprocessing
+import sys
+
+if __name__ == "__main__":
+    # PyInstaller must dispatch spawned fetch workers before importing the GUI.
+    multiprocessing.freeze_support()
+
 import flet as ft
 
-from services.error_service import ErrorService
 from services.export_service import ExportService
 from services.gemini_service import GeminiService
-from services.storage_service import StorageService
+from services.operation_tracker import OperationTracker
+from services.storage_service import SettingsStorageError, StorageService
 from services.website_fetch_service import WebsiteFetchService
 from ui.bulk_view import BulkView
 from ui.dialogs import DialogManager
+from ui.error_presenter import ErrorPresenter
 from ui.generate_view import GenerateView
 from ui.history_view import HistoryView
+from ui.shutdown_controller import ShutdownController, check_unsaved_results
+from ui_components import ResultCard
 
 
-def close_app(page: ft.Page) -> None:
-    """Close the application window from an explicit user action."""
-    page.window.close()
-
-
-async def main(page: ft.Page):
+async def main(
+    page: ft.Page, *, shutdown_factory: type[ShutdownController] = ShutdownController
+) -> None:
     page.title = "AI Meta Description Generator"
     page.theme_mode = ft.ThemeMode.LIGHT
     page.padding = 20
@@ -25,19 +32,12 @@ async def main(page: ft.Page):
     page.window.center()
     page.scroll = None
 
-    async def handle_disconnect(e):
-        import os
-
-        os._exit(0)
-
-    page.on_disconnect = handle_disconnect
-
     # Initialize Services
     storage = StorageService(page)
     export_service = ExportService()
     gemini_service = GeminiService()
     website_fetch_service = WebsiteFetchService()
-    error_service = ErrorService(page)
+    error_service = ErrorPresenter(page)
     dialogs = DialogManager(page)
 
     # Status Bar State
@@ -102,6 +102,7 @@ async def main(page: ft.Page):
         )
         page.update()
 
+    shutdown: ShutdownController
     page.appbar = ft.AppBar(
         leading=ft.Icon(ft.Icons.AUTO_AWESOME),
         title=ft.Text("AI Meta Description Generator"),
@@ -134,7 +135,7 @@ async def main(page: ft.Page):
                     ft.PopupMenuItem(
                         text="終了",
                         icon=ft.Icons.EXIT_TO_APP,
-                        on_click=lambda _: close_app(page),
+                        on_click=lambda e: page.run_task(shutdown.request_close, e),
                     ),
                 ]
             ),
@@ -152,14 +153,77 @@ async def main(page: ft.Page):
         expand=True,
     )
 
+    operations = OperationTracker()
+    generate_view.operations = operations
+    bulk_view.operations = operations
+    history_view.operations = operations
+
+    async def has_unsaved_results() -> bool:
+        cards = [
+            card for card in generate_view.results_column.controls if isinstance(card, ResultCard)
+        ]
+        return await check_unsaved_results(storage, cards, bool(bulk_view.retryable_urls))
+
+    def set_closing_busy(busy: bool) -> None:
+        tabs.disabled = busy
+        page.appbar.disabled = busy
+        if busy:
+            status_text.value = "終了待機中：生成・保存の完了を待っています..."
+        else:
+            status_text.value = "操作を再開できます"
+        page.update()
+
+    def stop_bulk() -> None:
+        bulk_view._cancel_requested = True
+        bulk_view._cancel_event.set()
+
+    shutdown = shutdown_factory(
+        page, operations, stop_bulk, has_unsaved_results, set_closing_busy, show_error
+    )
+
+    async def window_event(event: ft.WindowEvent) -> None:
+        if event.data == "close":
+            await shutdown.request_close(event)
+
+    page.window.prevent_close = True
+    page.window.on_event = window_event
+    page.on_disconnect = shutdown.disconnected
+    page.on_connect = shutdown.reconnected
     page.add(ft.Column([tabs, status_container], expand=True))
 
     # Initial Load
-    await storage.migrate_settings()
-    await generate_view.initialize()
-    await history_view.load_history()
+    async def initialize() -> None:
+        try:
+            await storage.migrate_settings()
+        except SettingsStorageError as exc:
+            await show_error(str(exc))
+        # A settings migration warning must not suppress an independent API-key
+        # read. GenerateView handles key and persistence errors without turning
+        # them into an implicit "do not save" choice.
+        await generate_view.initialize()
+        await history_view.load_history()
+
+    await operations.run(initialize)
     page.update()
+    # Explicit test handshake, only after storage and all initial views are ready.
+    import os
+
+    if os.environ.get("MDG_STARTUP_PROBE") == "1":
+        print("MDG_STARTUP_READY", flush=True)
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-shutdown"]:
+        from scripts.check_shutdown import check_shutdown
+
+        raise SystemExit(check_shutdown())
+    if sys.argv[1:] == ["--check-fetch-worker"]:
+        from scripts.check_fetch_worker import check_fetch_worker
+
+        raise SystemExit(check_fetch_worker())
+    for phase in ("write", "read", "cleanup"):
+        if sys.argv[1:] == [f"--check-api-key-storage-{phase}"]:
+            from scripts.check_api_key_storage import check_api_key_storage
+
+            raise SystemExit(check_api_key_storage(phase))
     ft.app(target=main)

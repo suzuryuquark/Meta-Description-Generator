@@ -4,7 +4,10 @@ from typing import Any
 import pytest
 
 from models.generation import (
+    DESCRIPTION_MAX_CHARS,
     DESCRIPTION_MIN_CHARS,
+    ENGLISH_DESCRIPTION_ACCEPTED_MAX_CHARS,
+    ENGLISH_DESCRIPTION_MAX_CHARS,
     GenerationSuggestions,
     MetaSuggestion,
     RefinementResult,
@@ -107,6 +110,8 @@ def test_generate_descriptions_passes_selected_model_and_schema():
     assert config.response_schema is GenerationSuggestions
     prompt = fake_models.generate_calls[0]["contents"]
     assert "タイトルタグとMeta Descriptionは必ず英語で出力すること" in prompt
+    assert "100文字～160文字" in prompt
+    assert "空白と句読点を含めて数え" in prompt
     assert "<global_instruction>\n指示\n</global_instruction>" in prompt
     assert "日本語で出力すること" not in prompt
     assert factory.api_keys == ["dummy-api-key"]
@@ -128,7 +133,7 @@ def test_generate_descriptions_rejects_invalid_description_length():
         )
     )
 
-    with pytest.raises(GeminiResponseError):
+    with pytest.raises(GeminiResponseError) as exc_info:
         service.generate_descriptions(
             "dummy-api-key",
             "gemini-test",
@@ -137,8 +142,98 @@ def test_generate_descriptions_rejects_invalid_description_length():
             "",
         )
 
+    message = str(exc_info.value)
+    assert "文字数が範囲外: 1案目 99文字、2案目 99文字、3案目 99文字" in message
+    assert "日本語descriptionは100文字～150文字" in message
 
-def test_generate_descriptions_retries_once_after_invalid_response():
+
+@pytest.mark.parametrize(
+    "length",
+    [ENGLISH_DESCRIPTION_MAX_CHARS + 1, 204, ENGLISH_DESCRIPTION_ACCEPTED_MAX_CHARS],
+)
+def test_generate_descriptions_accepts_english_above_recommended_maximum(length):
+    service = GeminiService(
+        client_factory=FakeClientFactory(
+            FakeClient(FakeModels(FakeResponse(parsed=make_suggestions(length))))
+        )
+    )
+
+    result = service.generate_descriptions(
+        "dummy-api-key",
+        "gemini-test",
+        "website content",
+        "",
+        "",
+        output_language="英語",
+    )
+
+    assert all(len(item.description) == length for item in result)
+
+
+def test_generate_descriptions_rejects_english_above_accepted_maximum():
+    invalid_length = ENGLISH_DESCRIPTION_ACCEPTED_MAX_CHARS + 1
+    invalid_payload = [
+        {
+            "title": f"pattern{i}",
+            "title_tag": f"title{i}",
+            "description": str(i) * invalid_length,
+        }
+        for i in range(1, 4)
+    ]
+    service = GeminiService(
+        client_factory=FakeClientFactory(
+            FakeClient(FakeModels(FakeResponse(parsed=invalid_payload)))
+        )
+    )
+
+    with pytest.raises(GeminiResponseError, match="100文字～220文字") as exc_info:
+        service.generate_descriptions(
+            "dummy-api-key",
+            "gemini-test",
+            "website content",
+            "",
+            "",
+            output_language="英語",
+        )
+
+    message = str(exc_info.value)
+    assert "1案目 221文字" in message
+    assert "推奨は100文字～160文字" in message
+
+
+def test_generate_descriptions_keeps_japanese_maximum():
+    service = GeminiService(
+        client_factory=FakeClientFactory(
+            FakeClient(FakeModels(FakeResponse(parsed=make_suggestions(DESCRIPTION_MAX_CHARS + 1))))
+        )
+    )
+
+    with pytest.raises(GeminiResponseError, match="100文字～150文字") as exc_info:
+        service.generate_descriptions(
+            "dummy-api-key",
+            "gemini-test",
+            "本文",
+            "",
+            "",
+            output_language="日本語",
+        )
+
+    assert "1案目 151文字" in str(exc_info.value)
+
+
+def test_generate_descriptions_reports_wrong_suggestion_count():
+    payload = [item.model_dump() for item in make_suggestions().root[:2]]
+    service = GeminiService(
+        client_factory=FakeClientFactory(FakeClient(FakeModels(FakeResponse(parsed=payload))))
+    )
+
+    with pytest.raises(GeminiResponseError) as exc_info:
+        service.generate_descriptions("dummy-api-key", "gemini-test", "本文", "", "")
+
+    assert "提案数は2件でした（必要数は3件）" in str(exc_info.value)
+
+
+def test_generate_descriptions_retries_once_after_invalid_response(caplog):
     invalid_payload = [
         {
             "title": f"パターン{i}",
@@ -166,10 +261,13 @@ def test_generate_descriptions_retries_once_after_invalid_response():
     assert len(result) == 3
     assert len(fake_models.generate_calls) == 2
     assert "前回の出力は要件を満たしませんでした" in fake_models.generate_calls[1]["contents"]
+    assert "99、99、99文字でした" in fake_models.generate_calls[1]["contents"]
+    assert "description_lengths=[99, 99, 99]" in caplog.text
+    assert "短短短" not in caplog.text
 
 
 def test_refine_description_passes_model_and_returns_validated_text():
-    expected = "修" * DESCRIPTION_MIN_CHARS
+    expected = "x" * 180
     fake_models = FakeModels(FakeResponse(parsed=RefinementResult(description=expected)))
     client = FakeClient(fake_models)
     service = GeminiService(client_factory=FakeClientFactory(client))
@@ -189,8 +287,35 @@ def test_refine_description_passes_model_and_returns_validated_text():
     assert fake_models.generate_calls[0]["model"] == "gemini-refine"
     prompt = fake_models.generate_calls[0]["contents"]
     assert "descriptionは必ず英語で出力すること" in prompt
+    assert "100文字～160文字" in prompt
     assert "日本語で出力すること" not in prompt
     assert client.closed is True
+
+
+def test_refine_description_reports_actual_length_for_english():
+    invalid_length = ENGLISH_DESCRIPTION_ACCEPTED_MAX_CHARS + 1
+    payload = {"description": "x" * invalid_length}
+    service = GeminiService(
+        client_factory=FakeClientFactory(FakeClient(FakeModels(FakeResponse(parsed=payload))))
+    )
+
+    with pytest.raises(GeminiResponseError) as exc_info:
+        service.refine_description(
+            "dummy-api-key",
+            "gemini-refine",
+            "website content",
+            "original",
+            "",
+            "",
+            "rewrite",
+            "英語",
+        )
+
+    message = str(exc_info.value)
+    assert "修正結果は221文字でした" in message
+    assert "受入範囲は100文字～220文字" in message
+    assert "推奨は100文字～160文字" in message
+    assert "x" * 100 not in message
 
 
 def test_generate_descriptions_rejects_unsupported_output_language():

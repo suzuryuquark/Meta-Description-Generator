@@ -1,5 +1,7 @@
 import asyncio
 import datetime
+import uuid
+from dataclasses import replace
 
 import flet as ft
 
@@ -8,12 +10,19 @@ from models.generation import (
     DEFAULT_GEMINI_MODEL,
     DEFAULT_OUTPUT_LANGUAGE,
     OUTPUT_LANGUAGES,
+    GeminiModelInfo,
+    description_length_requirements_text,
 )
+from models.generation_context import GenerationContext
+from models.history import HistoryEntry
+from services.error_service import user_error_message
 from services.gemini_service import GeminiService
-from services.storage_service import StorageService
+from services.operation_tracker import OperationTracker, tracked_callback, tracked_view
+from services.storage_service import HistoryStorageError, SettingsStorageError, StorageService
 from services.website_fetch_service import WebsiteFetchService
 
 
+@tracked_view
 class GenerateView(ft.Container):
     def __init__(
         self,
@@ -28,6 +37,7 @@ class GenerateView(ft.Container):
     ):
         super().__init__()
         self.page = page
+        self.operations: OperationTracker | None = None
         self.storage = storage
         self.error_service = error_service
         self.gemini_service = gemini_service
@@ -38,7 +48,8 @@ class GenerateView(ft.Container):
         self.padding = 10
         self.expand = True
 
-        self.current_website_text = ""
+        self._is_generating = False
+        self._template_load_revision = 0
 
         self.build_ui()
 
@@ -53,7 +64,23 @@ class GenerateView(ft.Container):
             filled=True,
         )
         self.save_key_btn = ft.IconButton(
-            icon=ft.Icons.SAVE, tooltip="APIキーを保存", on_click=self.save_api_key_click
+            icon=ft.Icons.SAVE, tooltip="APIキー設定を保存", on_click=self.save_api_key_click
+        )
+        self.delete_key_btn = ft.IconButton(
+            icon=ft.Icons.DELETE_OUTLINE,
+            tooltip="保存済みAPIキーを削除",
+            on_click=self.delete_api_key_click,
+        )
+        self.persist_api_key_checkbox = ft.Checkbox(
+            label="APIキーをこのWindowsユーザー用に暗号化して保存",
+            value=True,
+        )
+        self.api_key_security_note = ft.Text(
+            "このアプリ専用のキーを使用し、Google AI StudioでGemini APIのみに制限して、"
+            "利用量・請求アラートを設定してください。アラートは利用停止を保証しません。"
+            "共用PCでは保存をオフにしてください。保存方法の変更は保存ボタンで反映されます。",
+            size=12,
+            color=ft.Colors.GREY_700,
         )
 
         self.model_dropdown = ft.Dropdown(
@@ -105,6 +132,11 @@ class GenerateView(ft.Container):
             options=[ft.dropdown.Option(language) for language in OUTPUT_LANGUAGES],
             value=DEFAULT_OUTPUT_LANGUAGE,
         )
+        self.description_length_note = ft.Text(
+            description_length_requirements_text(),
+            size=12,
+            color=ft.Colors.GREY_700,
+        )
 
         # URL Inputs
         self.domain_input = ft.TextField(
@@ -147,8 +179,11 @@ class GenerateView(ft.Container):
                 ),
                 ft.Divider(),
                 ft.Row(
-                    [self.api_key_input, self.save_key_btn], alignment=ft.MainAxisAlignment.START
+                    [self.api_key_input, self.save_key_btn, self.delete_key_btn],
+                    alignment=ft.MainAxisAlignment.START,
                 ),
+                self.persist_api_key_checkbox,
+                self.api_key_security_note,
                 ft.Row(
                     [self.model_dropdown, self.refresh_models_btn],
                     alignment=ft.MainAxisAlignment.START,
@@ -177,6 +212,7 @@ class GenerateView(ft.Container):
                 self.global_instruction_input,
                 self.target_keywords_input,
                 self.output_language_dropdown,
+                self.description_length_note,
                 ft.Row(
                     [self.domain_input, ft.Text("/", size=20), self.path_input],
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -190,12 +226,30 @@ class GenerateView(ft.Container):
             scroll=ft.ScrollMode.AUTO,
         )
 
-    async def initialize(self):
-        # API key is preserved
-        self.api_key_input.value = await self.storage.get_api_key() or ""
+    async def initialize(self) -> None:
+        self.api_key_input.value = ""
+        self.persist_api_key_checkbox.value = True
+        try:
+            self.persist_api_key_checkbox.value = (
+                await self.storage.get_api_key_persistence_enabled()
+            )
+        except SettingsStorageError as exc:
+            await self.show_error(str(exc))
+        try:
+            api_key = await self.storage.get_api_key() or ""
+            self.api_key_input.value = api_key
+            if api_key:
+                self.persist_api_key_checkbox.value = True
+        except SettingsStorageError as exc:
+            await self.show_error(str(exc))
         saved_model = await self.storage.get_gemini_model()
         self.model_dropdown.value = saved_model
-        self.model_dropdown.options = [ft.dropdown.Option(key=saved_model, text=saved_model)]
+        try:
+            cached_models = await self.storage.get_cached_gemini_models()
+        except SettingsStorageError as exc:
+            cached_models = []
+            await self.show_error(str(exc))
+        self.model_dropdown.options = self._model_options(cached_models, saved_model)
 
         # Other fields are cleared on startup as requested
         self._clear_inputs(include_instruction=True)
@@ -223,38 +277,134 @@ class GenerateView(ft.Container):
             self.template_dropdown.value = None
         self.update()
 
-    async def on_template_change(self, e):
-        templates = await self.storage.get_templates()
+    async def on_template_change(self, e: ft.ControlEvent) -> None:
+        self._template_load_revision += 1
+        revision = self._template_load_revision
         name = e.control.value
+        templates = await self.storage.get_templates()
+        if revision != self._template_load_revision:
+            return
         if name in templates:
             data = templates[name]
-            if isinstance(data, dict):
-                self.global_instruction_input.value = data.get("instruction", "")
-                self.target_keywords_input.value = data.get("keywords", "")
-                self.domain_input.value = data.get("domain", "")
-                self.path_input.value = data.get("path", "")
-                self.tone_dropdown.value = data.get("tone", "SEO重視 (デフォルト)")
-                language = data.get("output_language", DEFAULT_OUTPUT_LANGUAGE)
-                self.output_language_dropdown.value = (
-                    language if language in OUTPUT_LANGUAGES else DEFAULT_OUTPUT_LANGUAGE
+            if isinstance(data, str):
+                data = {"instruction": data}
+            if not isinstance(data, dict):
+                await self.show_error(
+                    "テンプレートの形式を確認できません。入力内容は変更していません"
                 )
-            else:
-                # Legacy support for string-only templates
-                self.global_instruction_input.value = data
-                self.output_language_dropdown.value = DEFAULT_OUTPUT_LANGUAGE
+                return
+            defaults = {
+                "instruction": "",
+                "keywords": "",
+                "domain": "",
+                "path": "",
+                "tone": "SEO重視 (デフォルト)",
+                "output_language": DEFAULT_OUTPUT_LANGUAGE,
+            }
+            restored = {
+                key: data.get(key) if data.get(key) is not None else default
+                for key, default in defaults.items()
+            }
+            if any(not isinstance(value, str) for value in restored.values()):
+                await self.show_error(
+                    "テンプレートの形式を確認できません。入力内容は変更していません"
+                )
+                return
+            self.global_instruction_input.value = restored["instruction"]
+            self.target_keywords_input.value = restored["keywords"]
+            self.domain_input.value = restored["domain"]
+            self.path_input.value = restored["path"]
+            self.tone_dropdown.value = restored["tone"]
+            language = restored["output_language"]
+            self.output_language_dropdown.value = (
+                language if language in OUTPUT_LANGUAGES else DEFAULT_OUTPUT_LANGUAGE
+            )
             self.update()
 
-    async def save_api_key_click(self, e):
-        await self.storage.save_api_key(self.api_key_input.value)
-        await self.storage.save_gemini_model(
-            (self.model_dropdown.value or DEFAULT_GEMINI_MODEL).strip()
+    def _template_values(self) -> dict[str, str]:
+        return {
+            "instruction": self.global_instruction_input.value or "",
+            "keywords": self.target_keywords_input.value or "",
+            "domain": self.domain_input.value or "",
+            "path": self.path_input.value or "",
+            "tone": self.tone_dropdown.value or "SEO重視 (デフォルト)",
+            "output_language": self.output_language_dropdown.value or DEFAULT_OUTPUT_LANGUAGE,
+        }
+
+    async def save_api_key_click(self, e: ft.ControlEvent | None) -> None:
+        api_key = self.api_key_input.value or ""
+        if not api_key.strip():
+            await self.show_error("保存するAPIキーを入力してください")
+            return
+        try:
+            if self.persist_api_key_checkbox.value:
+                await self.storage.save_api_key(api_key)
+                await self.storage.save_api_key_persistence_enabled(True)
+                status = "APIキーをWindowsで暗号化して保存しました"
+            else:
+                await self.storage.delete_api_key()
+                await self.storage.save_api_key_persistence_enabled(False)
+                status = "APIキーは保存せず、このセッションだけで使用します"
+            await self.storage.save_gemini_model(
+                (self.model_dropdown.value or DEFAULT_GEMINI_MODEL).strip()
+            )
+        except SettingsStorageError as exc:
+            await self.show_error(str(exc))
+            return
+        await self.show_status(status)
+
+    async def delete_api_key_click(self, e: ft.ControlEvent | None) -> None:
+        @tracked_callback(self)
+        async def confirm_delete(_: ft.ControlEvent) -> None:
+            try:
+                await self.storage.delete_api_key()
+                await self.storage.save_api_key_persistence_enabled(False)
+            except SettingsStorageError as exc:
+                await self.show_error(str(exc))
+                return
+            self.api_key_input.value = ""
+            self.persist_api_key_checkbox.value = False
+            self.page.close(dialog)
+            self.update()
+            await self.show_status("保存済みAPIキーを削除しました")
+
+        dialog: ft.AlertDialog
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("保存済みAPIキーを削除しますか？"),
+            content=ft.Text(
+                "入力欄のキーも消去します。生成履歴や他の設定は削除しません。"
+                "実行中の生成は、開始時に読み込んだキーで継続します。"
+            ),
+            actions=[
+                ft.TextButton("キャンセル", on_click=lambda _: self.page.close(dialog)),
+                ft.TextButton("削除", on_click=confirm_delete),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
         )
-        await self.show_status("APIキーを保存しました")
+        self.page.open(dialog)
 
     async def on_model_change(self, e):
         model_name = (e.control.value or "").strip()
         if model_name:
             await self.storage.save_gemini_model(model_name)
+
+    @staticmethod
+    def _model_options(
+        models: list[GeminiModelInfo], current_model: str
+    ) -> list[ft.dropdown.Option]:
+        options = [
+            ft.dropdown.Option(key=model.model_id, text=model.option_label) for model in models
+        ]
+        if current_model not in {model.model_id for model in models}:
+            options.insert(
+                0,
+                ft.dropdown.Option(
+                    key=current_model,
+                    text=f"{current_model} [現在の設定]",
+                ),
+            )
+        return options
 
     async def refresh_models_click(self, e):
         api_key = (self.api_key_input.value or "").strip()
@@ -267,56 +417,42 @@ class GenerateView(ft.Container):
         self.update()
         try:
             models = await asyncio.to_thread(self.gemini_service.list_models, api_key)
-            options = [
-                ft.dropdown.Option(
-                    key=model.model_id,
-                    text=model.option_label,
-                )
-                for model in models
-            ]
-            if current_model not in {model.model_id for model in models}:
-                options.insert(
-                    0,
-                    ft.dropdown.Option(
-                        key=current_model,
-                        text=f"{current_model} [現在の設定]",
-                    ),
-                )
-            self.model_dropdown.options = options
+            await self.storage.save_cached_gemini_models(models)
+            self.model_dropdown.options = self._model_options(models, current_model)
             self.model_dropdown.value = current_model
             await self.show_status(f"利用可能なモデルを{len(models)}件取得しました")
         except Exception as ex:
-            if not await self.error_service.handle_exception(ex, "モデル一覧取得"):
-                await self.show_error(str(ex))
+            await self.error_service.handle_exception(ex, "モデル一覧取得")
+            await self.show_error(user_error_message(ex))
         finally:
             self.refresh_models_btn.disabled = False
             self.update()
 
-    async def save_template_click(self, e):
+    async def save_template_click(self, e: ft.ControlEvent) -> None:
         # Overwrite current selection
         name = self.template_dropdown.value
         if not name:
-            return await self.show_error(
+            await self.show_error(
                 "上書きするテンプレートを選択してください。新規作成は '+' ボタンを使用してください。"
             )
+            return
 
+        saved_values = self._template_values()
         templates = await self.storage.get_templates()
-        templates[name] = {
-            "instruction": self.global_instruction_input.value,
-            "keywords": self.target_keywords_input.value,
-            "domain": self.domain_input.value,
-            "path": self.path_input.value,
-            "tone": self.tone_dropdown.value,
-            "output_language": self.output_language_dropdown.value,
-        }
+        templates[name] = saved_values
         await self.storage.save_templates(templates)
+        if self.template_dropdown.value == name and self._template_values() != saved_values:
+            self.template_dropdown.value = None
+            self.update()
         await self.show_status(f"テンプレート '{name}' を更新しました")
 
-    async def new_template_click(self, e):
-        async def confirm_save(e):
-            name = name_input.value.strip()
+    async def new_template_click(self, e: ft.ControlEvent) -> None:
+        @tracked_callback(self)
+        async def confirm_save(e: ft.ControlEvent) -> None:
+            name = (name_input.value or "").strip()
             if not name:
                 return
+            saved_values = self._template_values()
             templates = await self.storage.get_templates()
             if name in templates:
                 # Basic name duplication check
@@ -325,26 +461,15 @@ class GenerateView(ft.Container):
                 )
                 return
 
-            templates[name] = {
-                "instruction": self.global_instruction_input.value,
-                "keywords": self.target_keywords_input.value,
-                "domain": self.domain_input.value,
-                "path": self.path_input.value,
-                "tone": self.tone_dropdown.value,
-                "output_language": self.output_language_dropdown.value,
-            }
+            templates[name] = saved_values
             await self.storage.save_templates(templates)
             self.page.close(dialog)
             await self.load_templates()
 
             # Select the new template
-            self.template_dropdown.value = name
-
-            # Clear other fields (except the instruction that was just saved)
-            self._clear_inputs(
-                include_instruction=False,
-                include_output_language=False,
-            )
+            # Keep results and inputs. If the user edited while saving, do not label
+            # those unsaved values as the newly saved template or overwrite them.
+            self.template_dropdown.value = name if self._template_values() == saved_values else None
 
             self.update()
             await self.show_status(f"新規テンプレート '{name}' を作成しました")
@@ -366,6 +491,7 @@ class GenerateView(ft.Container):
         if not name:
             return await self.show_error("削除するテンプレートを選択してください。")
 
+        @tracked_callback(self)
         async def confirm_delete(e):
             templates = await self.storage.get_templates()
             if name in templates:
@@ -396,60 +522,62 @@ class GenerateView(ft.Container):
         )
         self.page.open(dialog)
 
-    async def generate_descriptions_click(self, e):
-        api_key = self.api_key_input.value
-        model_name = (self.model_dropdown.value or "").strip()
-        domain = self.domain_input.value.strip().rstrip("/")
-        path = self.path_input.value.strip().lstrip("/")
-        url = f"{domain}/{path}"
-
-        # Save current settings
-        await self.storage.save_global_instruction(self.global_instruction_input.value)
-        await self.storage.save_target_keywords(self.target_keywords_input.value)
-        await self.storage.save_last_domain(domain)
-        if model_name:
-            await self.storage.save_gemini_model(model_name)
-
-        if not api_key:
-            return await self.show_error("APIキーを入力してください")
-        if not model_name:
-            return await self.show_error("使用するGeminiモデルを指定してください")
-        if not domain:
-            return await self.show_error("ドメインを入力してください")
-
-        self.results_column.controls.clear()
-        await self.show_status("Webサイトを解析中...")
+    async def generate_descriptions_click(self, e: ft.ControlEvent) -> None:
+        if self._is_generating:
+            return
+        self._is_generating = True
         self.generate_btn.disabled = True
-        self.update()
-
         try:
-            self.current_website_text = await asyncio.to_thread(
-                self.website_fetch_service.fetch_text, url
+            api_key = self.api_key_input.value or ""
+            context = GenerationContext(
+                request_id=uuid.uuid4().hex,
+                domain=(self.domain_input.value or "").strip().rstrip("/"),
+                path=(self.path_input.value or "").strip().lstrip("/"),
+                model_name=(self.model_dropdown.value or "").strip(),
+                instruction=self.global_instruction_input.value or "",
+                keywords=self.target_keywords_input.value or "",
+                tone=self.tone_dropdown.value or "",
+                output_language=self.output_language_dropdown.value or DEFAULT_OUTPUT_LANGUAGE,
             )
-
+            if not api_key or not context.model_name or not context.domain:
+                await self.show_error("APIキー・使用モデル・ドメインを入力してください")
+                return
+            self.update()
+            await self.storage.save_global_instruction(context.instruction)
+            await self.storage.save_target_keywords(context.keywords)
+            await self.storage.save_last_domain(context.domain)
+            await self.storage.save_gemini_model(context.model_name)
+            self.results_column.controls.clear()
+            await self.show_status("Webサイトを解析中...")
+            website_text = await asyncio.to_thread(
+                self.website_fetch_service.fetch_text, context.url
+            )
+            context = replace(context, website_text=website_text)
             await self.show_status("AIが説明文を生成中...")
             suggestions = await asyncio.to_thread(
                 self.gemini_service.generate_descriptions,
                 api_key,
-                model_name,
-                self.current_website_text,
-                self.global_instruction_input.value,
-                self.target_keywords_input.value,
-                tone=self.tone_dropdown.value,
-                output_language=self.output_language_dropdown.value,
+                context.model_name,
+                context.website_text,
+                context.instruction,
+                context.keywords,
+                tone=context.tone,
+                output_language=context.output_language,
             )
 
             cards = []
             for item in suggestions:
                 card = ui_components.create_result_card(
                     item,
-                    domain,
-                    path,
-                    model_name,
+                    context.domain,
+                    context.path,
+                    context.model_name,
                     self.copy_to_clipboard,
                     self.open_refine_dialog,
                     self.save_result_history_click,
+                    context.output_language,
                 )
+                card.generation_context = context
                 self.results_column.controls.append(card)
                 cards.append(card)
 
@@ -458,45 +586,41 @@ class GenerateView(ft.Container):
             await self.show_status("生成完了！")
 
         except Exception as ex:
-            if not await self.error_service.handle_exception(ex, "通常生成"):
-                await self.show_error(str(ex))
+            await self.error_service.handle_exception(ex, "通常生成")
+            await self.show_error(user_error_message(ex))
 
-        self.generate_btn.disabled = False
-        self.update()
+        finally:
+            self._is_generating = False
+            self.generate_btn.disabled = False
+            self.update()
 
-    async def save_to_history(self, cards: list[ui_components.ResultCard]):
-        history = await self.storage.get_history()
+    async def save_to_history(self, cards: list[ui_components.ResultCard]) -> None:
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        for card in cards:
-            history.append(self._history_entry(card, timestamp, "生成結果"))
-        await self.storage.save_history(history)
+        await self.storage.append_history(
+            [self._history_entry(card, timestamp, "生成結果") for card in cards]
+        )
 
-    async def save_result_history_click(self, e):
+    async def save_result_history_click(self, e: ft.ControlEvent) -> None:
         card = e.control.data
         if not isinstance(card, ui_components.ResultCard):
-            return await self.show_error("保存対象の生成結果を特定できませんでした")
-        await self.persist_result_card(card)
+            await self.show_error("保存対象の生成結果を特定できませんでした")
+            return
+        try:
+            await self.persist_result_card(card)
+        except HistoryStorageError as exc:
+            await self.show_error(str(exc))
+            return
         await self.load_history_cmd()
         await self.show_status("編集内容を履歴へ反映しました")
 
-    async def persist_result_card(self, card: ui_components.ResultCard):
-        history = await self.storage.get_history()
+    async def persist_result_card(self, card: ui_components.ResultCard) -> None:
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         updated_entry = self._history_entry(card, timestamp, "編集済み")
-        for index, entry in enumerate(history):
-            if entry.get("id") == card.history_id:
-                updated_entry["timestamp"] = entry.get("timestamp", timestamp)
-                updated_entry["updated_at"] = timestamp
-                history[index] = updated_entry
-                break
-        else:
-            history.append(updated_entry)
-        await self.storage.save_history(history)
+        updated_entry["updated_at"] = timestamp
+        await self.storage.update_history_entry(updated_entry)
 
     @staticmethod
-    def _history_entry(
-        card: ui_components.ResultCard, timestamp: str, status: str
-    ) -> dict[str, str]:
+    def _history_entry(card: ui_components.ResultCard, timestamp: str, status: str) -> HistoryEntry:
         return {
             "id": card.history_id,
             "url": card.url,
@@ -506,6 +630,7 @@ class GenerateView(ft.Container):
             "pattern": card.pattern,
             "title_tag": card.title_tag,
             "description": card.description,
+            "output_language": card.output_language,
         }
 
     async def copy_to_clipboard(self, e):
@@ -518,40 +643,12 @@ class GenerateView(ft.Container):
             return await self.show_error("修正対象の生成結果を特定できませんでした")
         refine_input = ft.TextField(label="修正の指示", multiline=True, autofocus=True, filled=True)
 
-        async def submit(e):
+        @tracked_callback(self)
+        async def submit(e: ft.ControlEvent) -> None:
             if not refine_input.value:
                 return
             self.page.close(dialog)
-            await self.show_status("修正案を生成中...")
-
-            try:
-                model_name = (self.model_dropdown.value or "").strip()
-                refined = await asyncio.to_thread(
-                    self.gemini_service.refine_description,
-                    self.api_key_input.value,
-                    model_name,
-                    self.current_website_text,
-                    target_card.description,
-                    self.global_instruction_input.value,
-                    self.target_keywords_input.value,
-                    refine_input.value,
-                    self.output_language_dropdown.value,
-                )
-
-                target_card.model_name = model_name
-                target_card.set_description(refined)
-                await self.persist_result_card(target_card)
-                await self.load_history_cmd()
-                orig_color = target_card.color
-                target_card.color = ft.Colors.GREEN_50
-                target_card.update()
-                await self.show_status("修正完了！")
-                await asyncio.sleep(1.5)
-                target_card.color = orig_color
-                target_card.update()
-            except Exception as ex:
-                if not await self.error_service.handle_exception(ex, "修正生成"):
-                    await self.show_error(str(ex))
+            await self.refine_result(target_card, refine_input.value)
 
         dialog: ft.AlertDialog
         dialog = ft.AlertDialog(
@@ -572,3 +669,46 @@ class GenerateView(ft.Container):
             ],
         )
         self.page.open(dialog)
+
+    async def refine_result(self, card: ui_components.ResultCard, instruction: str) -> None:
+        if card.is_refining:
+            return
+        context = card.generation_context
+        if context is None or card not in self.results_column.controls:
+            await self.show_error(
+                "この結果の生成条件を確認できません。通常生成からやり直してください"
+            )
+            return
+        api_key = self.api_key_input.value or ""
+        if not api_key or not instruction.strip():
+            await self.show_error("APIキーと修正の指示を入力してください")
+            return
+        description = card.description
+        card.is_refining = True
+        try:
+            await self.show_status("修正案を生成中...")
+            refined = await asyncio.to_thread(
+                self.gemini_service.refine_description,
+                api_key,
+                context.model_name,
+                context.website_text,
+                description,
+                context.instruction,
+                context.keywords,
+                instruction,
+                context.output_language,
+            )
+            if card not in self.results_column.controls or card.description != description:
+                await self.show_error(
+                    "結果が切り替わったか編集されたため、修正案は反映していません"
+                )
+                return
+            card.set_description(refined)
+            await self.persist_result_card(card)
+            await self.load_history_cmd()
+            await self.show_status("修正完了！")
+        except Exception as ex:
+            await self.error_service.handle_exception(ex, "修正生成")
+            await self.show_error(user_error_message(ex))
+        finally:
+            card.is_refining = False
