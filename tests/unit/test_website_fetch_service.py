@@ -1,4 +1,5 @@
 from collections.abc import Iterable
+from typing import Any
 
 import pytest
 
@@ -90,9 +91,20 @@ class FakeSession:
         self.responses = responses
         self.calls: list[str] = []
         self.trust_env = True
+        self.mounts: dict[str, Any] = {}
+        self.targets: list[tuple[str, str, int]] = []
+
+    def mount(self, prefix, adapter):
+        self.mounts[prefix] = adapter
+
+    def close(self):
+        for adapter in self.mounts.values():
+            adapter.close()
 
     def get(self, url: str, **_kwargs) -> FakeResponse:
         self.calls.append(url)
+        adapter = self.mounts["https://"]
+        self.targets.append((adapter.host, adapter.address, adapter.port))
         return self.responses.pop(0)
 
 
@@ -118,10 +130,36 @@ def test_redirect_target_is_validated_before_second_request() -> None:
     service, session = make_service([response])
 
     with pytest.raises(UrlValidationError):
-        service.fetch("https://example.com/start")
+        service._fetch("https://example.com/start")
 
     assert session.calls == ["https://example.com/start"]
     assert response.closed
+
+
+def test_retry_and_redirect_each_pin_fresh_validated_destination() -> None:
+    addresses = iter([["93.184.216.34"], ["1.1.1.1"], ["8.8.8.8"]])
+    service, session = make_service(
+        [
+            FakeResponse(503),
+            FakeResponse(302, headers={"Location": "https://other.example:8443/final"}),
+            FakeResponse(),
+        ],
+        resolver=lambda *_: next(addresses),
+    )
+    assert service._fetch("https://example.com/").content == "content"
+    assert session.targets == [
+        ("example.com", "93.184.216.34", 443),
+        ("example.com", "1.1.1.1", 443),
+        ("other.example", "8.8.8.8", 8443),
+    ]
+
+
+def test_retry_rejects_new_private_dns_result_before_request() -> None:
+    addresses = iter([["93.184.216.34"], ["127.0.0.1"]])
+    service, session = make_service([FakeResponse(503)], resolver=lambda *_: next(addresses))
+    with pytest.raises(UrlValidationError):
+        service._fetch("https://example.com/")
+    assert len(session.calls) == 1
 
 
 def test_fetch_retries_retry_after_status() -> None:
@@ -134,7 +172,7 @@ def test_fetch_retries_retry_after_status() -> None:
         sleeper=waits.append,
     )
 
-    page = service.fetch("https://example.com/")
+    page = service._fetch("https://example.com/")
 
     assert page.content == "success"
     assert len(session.calls) == 2
@@ -153,7 +191,7 @@ def test_fetch_revalidates_dns_for_each_retry() -> None:
         resolver=resolver,
     )
 
-    service.fetch("https://example.com/")
+    service._fetch("https://example.com/")
 
     assert len(resolutions) == 2
 
@@ -165,7 +203,7 @@ def test_fetch_rejects_content_length_over_limit() -> None:
     )
 
     with pytest.raises(ResponseTooLargeError):
-        service.fetch("https://example.com/")
+        service._fetch("https://example.com/")
 
 
 def test_fetch_stops_stream_over_limit() -> None:
@@ -174,14 +212,14 @@ def test_fetch_stops_stream_over_limit() -> None:
     )
 
     with pytest.raises(ResponseTooLargeError):
-        service.fetch("https://example.com/")
+        service._fetch("https://example.com/")
 
 
 def test_fetch_rejects_non_html_content() -> None:
     service, _ = make_service([FakeResponse(headers={"Content-Type": "application/pdf"})])
 
     with pytest.raises(UnsupportedContentTypeError):
-        service.fetch("https://example.com/")
+        service._fetch("https://example.com/")
 
 
 def test_extractor_prioritizes_main_and_collects_metadata() -> None:

@@ -43,10 +43,14 @@ if not flet_executable.is_file():
     raise RuntimeError(f"Flet executable was not found: {flet_executable}")
 
 update_flet_view_icon(str(flet_executable), str(icon_path))
+# Flutter derives the settings directory from CompanyName\ProductName
+# (%APPDATA%\suzuryuquark\Meta Description Generator). Changing either value
+# orphans every user's history, templates, and API key. Task Manager shows
+# FileDescription, so only that carries the display name.
 version_file = update_flet_view_version_info(
     exe_path=str(flet_executable),
     product_name="Meta Description Generator",
-    file_description="Gemini APIを利用したMeta title・description生成ツール",
+    file_description="AI Meta Description Generator",
     product_version=options.version,
     file_version=file_version,
     company_name="suzuryuquark",
@@ -57,7 +61,7 @@ a = Analysis(
     [str(project_root / "main.py")],
     pathex=[str(project_root)],
     binaries=[],
-    datas=[],
+    datas=[(str(project_root / "CHANGELOG.md"), ".")],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

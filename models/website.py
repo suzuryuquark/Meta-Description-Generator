@@ -53,9 +53,11 @@ class FetchedPage:
     final_url: str
     metadata: PageMetadata
     content: str
+    content_truncated: bool = False
 
     def to_prompt_text(self, maximum_tokens: int = 12_000) -> str:
         metadata_lines = [
+            "本文は抽出上限により一部省略されています" if self.content_truncated else "",
             f"取得URL: {self.final_url}",
             f"Title: {self.metadata.title}",
             f"Current Description: {self.metadata.description}",

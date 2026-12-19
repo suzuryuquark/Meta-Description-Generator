@@ -1,9 +1,28 @@
 import csv
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 
 class ExportService:
     @staticmethod
-    def export_history_to_csv(filepath: str, history: list):
+    def spreadsheet_text(value: str) -> str:
+        """Keep untrusted CSV cells literal without modifying stored metadata."""
+        # Spreadsheet importers may ignore leading whitespace/control characters.
+        first = next(
+            (
+                index
+                for index, char in enumerate(value)
+                if not char.isspace() and ord(char) > 32 and char not in ("\x7f", "\ufeff")
+            ),
+            len(value),
+        )
+        prefix = value[first:]
+        if prefix.startswith(("=", "+", "-", "@")) or value.startswith(("\t", "\r", "\n")):
+            return "'" + value
+        return value
+
+    @staticmethod
+    def export_history_to_csv(filepath: str, history: Sequence[Mapping[str, Any]]) -> None:
         if not history:
             raise ValueError("保存する履歴がありません")
 
@@ -28,14 +47,14 @@ class ExportService:
                 desc = entry.get("description", "")
                 writer.writerow(
                     [
-                        entry.get("timestamp", ""),
-                        entry.get("url", ""),
-                        entry.get("model", ""),
-                        entry.get("status", ""),
-                        entry.get("pattern", ""),
-                        title,
+                        ExportService.spreadsheet_text(entry.get("timestamp", "")),
+                        ExportService.spreadsheet_text(entry.get("url", "")),
+                        ExportService.spreadsheet_text(entry.get("model", "")),
+                        ExportService.spreadsheet_text(entry.get("status", "")),
+                        ExportService.spreadsheet_text(entry.get("pattern", "")),
+                        ExportService.spreadsheet_text(title),
                         len(title),
-                        desc,
+                        ExportService.spreadsheet_text(desc),
                         len(desc),
                     ]
                 )

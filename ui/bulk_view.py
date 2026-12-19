@@ -1,14 +1,26 @@
 import asyncio
+import threading
 import uuid
 
 import flet as ft
 
 from models.bulk import BulkItemState, BulkItemStatus
-from models.generation import DEFAULT_OUTPUT_LANGUAGE, MetaSuggestion
+from models.generation import (
+    DEFAULT_OUTPUT_LANGUAGE,
+    MetaSuggestion,
+    description_length_requirements_text,
+)
+from models.history import HistoryEntry
+from services.error_service import user_error_message
 from services.gemini_service import GeminiService
+from services.operation_tracker import OperationTracker, tracked_view
 from services.rate_limiter import AsyncRateLimiter
 from services.storage_service import StorageService
-from services.website_fetch_service import WebsiteFetchError, WebsiteFetchService
+from services.website_fetch_service import (
+    FetchCancelledError,
+    WebsiteFetchError,
+    WebsiteFetchService,
+)
 
 MAX_BULK_URLS = 50
 
@@ -33,6 +45,7 @@ STATUS_ICONS = {
 }
 
 
+@tracked_view
 class BulkView(ft.Container):
     def __init__(
         self,
@@ -49,6 +62,7 @@ class BulkView(ft.Container):
     ) -> None:
         super().__init__()
         self.page = page
+        self.operations: OperationTracker | None = None
         self.storage = storage
         self.error_service = error_service
         self.gemini_service = gemini_service
@@ -64,6 +78,7 @@ class BulkView(ft.Container):
         self.item_status_controls: dict[str, tuple[ft.Icon, ft.Text, ft.Text]] = {}
         self.retryable_urls: list[str] = []
         self._cancel_requested = False
+        self._cancel_event = threading.Event()
         self._is_running = False
 
         self.build_ui()
@@ -78,6 +93,11 @@ class BulkView(ft.Container):
             width=800,
             border=ft.InputBorder.OUTLINE,
             filled=True,
+        )
+        self.description_length_note = ft.Text(
+            "通常生成タブで選択した出力言語を使用します。" + description_length_requirements_text(),
+            size=12,
+            color=ft.Colors.GREY_700,
         )
 
         self.generate_btn = ft.ElevatedButton(
@@ -114,6 +134,7 @@ class BulkView(ft.Container):
                 ),
                 ft.Divider(),
                 self.urls_input,
+                self.description_length_note,
                 ft.Row([self.generate_btn, self.cancel_btn, self.retry_failed_btn]),
                 self.status_text,
                 self.progress_bar,
@@ -151,6 +172,7 @@ class BulkView(ft.Container):
     def cancel_bulk_click(self, _event) -> None:
         if self._is_running:
             self._cancel_requested = True
+            self._cancel_event.set()
             self.cancel_btn.disabled = True
             self.status_text.value = (
                 "キャンセルしています。現在の処理が終了するまでお待ちください..."
@@ -158,9 +180,12 @@ class BulkView(ft.Container):
             self.update()
 
     async def _run_urls(self, urls: list[str], *, skipped_count: int) -> None:
-        settings = self.get_settings()
+        if self._is_running:
+            return
+        settings = dict(self.get_settings())
         api_key = (settings.get("api_key") or "").strip()
         model_name = (settings.get("model") or "").strip()
+        output_language = settings.get("output_language") or DEFAULT_OUTPUT_LANGUAGE
         if not api_key:
             await self.show_error("APIキーを入力してください")
             return
@@ -185,7 +210,7 @@ class BulkView(ft.Container):
                     self.status_text.value = f"取得中 ({index + 1}/{len(urls)}): {url}"
                     self.update()
                     website_text = await asyncio.to_thread(
-                        self.website_fetch_service.fetch_text, url
+                        self.website_fetch_service.fetch_text, url, cancel_event=self._cancel_event
                     )
 
                     if self._is_cancel_requested():
@@ -195,6 +220,9 @@ class BulkView(ft.Container):
                         break
 
                     await self.rate_limiter.acquire()
+                    if self._is_cancel_requested():
+                        cancelled_count += self._cancel_remaining(urls[index:])
+                        break
                     self._set_item_status(url, BulkItemStatus.GENERATING)
                     self.status_text.value = f"生成中 ({index + 1}/{len(urls)}): {url}"
                     self.update()
@@ -203,12 +231,10 @@ class BulkView(ft.Container):
                         api_key,
                         model_name,
                         website_text,
-                        settings.get("global_instruction"),
-                        settings.get("target_keywords"),
-                        tone=settings.get("tone"),
-                        output_language=(
-                            settings.get("output_language") or DEFAULT_OUTPUT_LANGUAGE
-                        ),
+                        settings.get("global_instruction") or "",
+                        settings.get("target_keywords") or "",
+                        tone=settings.get("tone") or "",
+                        output_language=output_language,
                     )
 
                     if self._is_cancel_requested():
@@ -218,20 +244,21 @@ class BulkView(ft.Container):
                         break
 
                     self._append_results(url, suggestions)
-                    await self.save_to_history(url, suggestions, model_name)
+                    await self.save_to_history(url, suggestions, model_name, output_language)
                     self._set_item_status(
                         url, BulkItemStatus.SUCCESS, f"{len(suggestions)}案を履歴へ保存"
                     )
                     success_count += 1
+                except FetchCancelledError:
+                    cancelled_count += self._cancel_remaining(urls[index:])
+                    break
                 except Exception as exc:
                     failed_count += 1
                     self.retryable_urls.append(url)
                     message = self._safe_error_message(exc)
                     self._set_item_status(url, BulkItemStatus.FAILED, message)
                     if not isinstance(exc, WebsiteFetchError):
-                        is_critical = await self.error_service.handle_exception(
-                            exc, f"一括生成 ({url})"
-                        )
+                        is_critical = await self.error_service.handle_exception(exc, "一括生成")
                         if is_critical:
                             remaining_urls = urls[index + 1 :]
                             not_run_count += self._mark_not_run(remaining_urls)
@@ -255,6 +282,7 @@ class BulkView(ft.Container):
     def _prepare_job(self, urls: list[str]) -> None:
         self._is_running = True
         self._cancel_requested = False
+        self._cancel_event = threading.Event()
         self.retryable_urls = []
         self.items = {url: BulkItemState(url) for url in urls}
         self.item_status_controls.clear()
@@ -361,19 +389,21 @@ class BulkView(ft.Container):
 
     @staticmethod
     def _safe_error_message(exc: Exception) -> str:
-        if isinstance(exc, WebsiteFetchError):
-            return str(exc)
-        return "生成処理に失敗しました"
+        return user_error_message(exc)
 
     async def save_to_history(
-        self, url: str, suggestions: list[MetaSuggestion], model_name: str
+        self,
+        url: str,
+        suggestions: list[MetaSuggestion],
+        model_name: str,
+        output_language: str = DEFAULT_OUTPUT_LANGUAGE,
     ) -> None:
-        history = await self.storage.get_history()
+        entries: list[HistoryEntry] = []
         import datetime
 
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         for item in suggestions:
-            history.append(
+            entries.append(
                 {
                     "url": url,
                     "id": uuid.uuid4().hex,
@@ -383,6 +413,7 @@ class BulkView(ft.Container):
                     "pattern": item.title,
                     "title_tag": item.title_tag,
                     "description": item.description,
+                    "output_language": output_language,
                 }
             )
-        await self.storage.save_history(history)
+        await self.storage.append_history(entries)

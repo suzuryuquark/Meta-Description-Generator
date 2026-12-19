@@ -1,4 +1,7 @@
 import csv
+from types import SimpleNamespace
+
+import flet as ft
 
 from models.generation import DESCRIPTION_MIN_CHARS, MetaSuggestion
 from services.export_service import ExportService
@@ -26,8 +29,14 @@ def test_result_card_exposes_named_values_for_history():
         noop,
         noop,
     )
-    card.title_field.value = "編集タイトル"
-    card.description_field.value = "編" * 120
+    card.preview_title.update = lambda: None
+    card.preview_description.update = lambda: None
+    card.title_count.update = lambda: None
+    card.description_count.update = lambda: None
+    card.title_field.on_change(SimpleNamespace(control=card.title_field, data="編集タイトル"))
+    card.description_field.on_change(
+        SimpleNamespace(control=card.description_field, data="編" * 120)
+    )
 
     assert isinstance(card, ResultCard)
     entry = GenerateView._history_entry(card, "2026-07-31 12:00:00", "編集済み")
@@ -37,6 +46,33 @@ def test_result_card_exposes_named_values_for_history():
     assert entry["status"] == "編集済み"
     assert entry["title_tag"] == "編集タイトル"
     assert entry["description"] == "編" * 120
+    assert entry["output_language"] == "日本語"
+
+
+def test_english_result_card_accepts_160_character_description():
+    suggestion = MetaSuggestion(
+        title="English",
+        title_tag="English title",
+        description="x" * 160,
+    )
+
+    card = create_result_card(
+        suggestion,
+        "https://example.com",
+        "page",
+        "gemini-test",
+        noop,
+        noop,
+        noop,
+        "英語",
+    )
+    card.update = lambda: None
+    card.set_description("y" * 160)
+
+    assert card.description_count.color == ft.Colors.GREY
+    card.set_description("z" * 161)
+    assert card.description_count.color == ft.Colors.RED
+    assert card.output_language == "英語"
 
 
 def test_csv_export_includes_model_and_status(tmp_path):

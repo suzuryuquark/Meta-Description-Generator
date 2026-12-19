@@ -3,11 +3,12 @@ import uuid
 import flet as ft
 
 from models.generation import (
-    DESCRIPTION_MAX_CHARS,
-    DESCRIPTION_MIN_CHARS,
+    DEFAULT_OUTPUT_LANGUAGE,
     TITLE_MAX_CHARS,
     MetaSuggestion,
+    description_recommended_limits,
 )
+from models.generation_context import GenerationContext
 
 
 class ResultCard(ft.Card):
@@ -27,6 +28,7 @@ class ResultCard(ft.Card):
         description_copy_button: ft.IconButton,
         preview_title: ft.Text,
         preview_description: ft.Text,
+        output_language: str,
     ):
         super().__init__(content=content)
         self.history_id = history_id
@@ -41,6 +43,9 @@ class ResultCard(ft.Card):
         self.description_copy_button = description_copy_button
         self.preview_title = preview_title
         self.preview_description = preview_description
+        self.output_language = output_language
+        self.generation_context: GenerationContext | None = None
+        self.is_refining = False
 
     @property
     def title_tag(self) -> str:
@@ -57,8 +62,7 @@ class ResultCard(ft.Card):
         self._set_count_style(
             self.description_count,
             len(description),
-            DESCRIPTION_MIN_CHARS,
-            DESCRIPTION_MAX_CHARS,
+            *description_recommended_limits(self.output_language),
         )
         self.update()
 
@@ -206,18 +210,25 @@ def create_result_card(
     on_copy,
     open_refine_dialog,
     on_save_history,
+    output_language=DEFAULT_OUTPUT_LANGUAGE,
 ):
     # SERP Preview
     serp_preview, preview_title, preview_desc = create_serp_preview(
         domain, path, item.title_tag, item.description
     )
 
-    def update_preview_title(e):
-        preview_title.value = e.control.value
+    def event_text_value(e: ft.ControlEvent) -> str:
+        """Commit the client event value before another control reads this field."""
+        value = e.data if isinstance(e.data, str) else (e.control.value or "")
+        e.control.value = value
+        return value
+
+    def update_preview_title(value: str) -> None:
+        preview_title.value = value
         preview_title.update()
 
-    def update_preview_desc(e):
-        preview_desc.value = e.control.value
+    def update_preview_desc(value: str) -> None:
+        preview_desc.value = value
         preview_desc.update()
 
     # --- Validation Logic ---
@@ -275,8 +286,9 @@ def create_result_card(
     title_count_text = ft.Text(f"{title_len}文字", size=12, color=title_color, weight=title_weight)
 
     def on_title_change(e):
-        update_preview_title(e)
-        validate_count(e.control.value, None, TITLE_MAX_CHARS, title_count_text)
+        value = event_text_value(e)
+        update_preview_title(value)
+        validate_count(value, None, TITLE_MAX_CHARS, title_count_text)
 
     title_field = ft.TextField(
         value=title_tag_val,
@@ -312,21 +324,23 @@ def create_result_card(
 
     # --- Description Controls ---
     desc_val = item.description
+    description_min, description_max = description_recommended_limits(output_language)
 
     # Pre-calculate initial style
     desc_len = len(desc_val)
-    desc_outside_range = desc_len < DESCRIPTION_MIN_CHARS or desc_len > DESCRIPTION_MAX_CHARS
+    desc_outside_range = desc_len < description_min or desc_len > description_max
     desc_color = ft.Colors.RED if desc_outside_range else ft.Colors.GREY
     desc_weight = ft.FontWeight.BOLD if desc_outside_range else ft.FontWeight.NORMAL
 
     desc_count_text = ft.Text(f"{desc_len}文字", size=12, color=desc_color, weight=desc_weight)
 
     def on_desc_change(e):
-        update_preview_desc(e)
+        value = event_text_value(e)
+        update_preview_desc(value)
         validate_count(
-            e.control.value,
-            DESCRIPTION_MIN_CHARS,
-            DESCRIPTION_MAX_CHARS,
+            value,
+            description_min,
+            description_max,
             desc_count_text,
         )
 
@@ -344,8 +358,8 @@ def create_result_card(
         tooltip="手動修正",
         data={
             "field": desc_field,
-            "minimum": DESCRIPTION_MIN_CHARS,
-            "maximum": DESCRIPTION_MAX_CHARS,
+            "minimum": description_min,
+            "maximum": description_max,
         },
         on_click=toggle_edit,
     )
@@ -430,6 +444,7 @@ def create_result_card(
         description_copy_button=description_copy_button,
         preview_title=preview_title,
         preview_description=preview_desc,
+        output_language=output_language,
     )
     refine_button.data = card
     save_history_button.data = card
