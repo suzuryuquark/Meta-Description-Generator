@@ -193,13 +193,14 @@ async def main(
 
     # Initial Load
     async def initialize() -> None:
-        api_key_migration_failed = False
         try:
             await storage.migrate_settings()
         except SettingsStorageError as exc:
-            api_key_migration_failed = True
             await show_error(str(exc))
-        await generate_view.initialize(load_api_key=not api_key_migration_failed)
+        # A settings migration warning must not suppress an independent API-key
+        # read. GenerateView handles key and persistence errors without turning
+        # them into an implicit "do not save" choice.
+        await generate_view.initialize()
         await history_view.load_history()
 
     await operations.run(initialize)

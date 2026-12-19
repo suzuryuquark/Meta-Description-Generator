@@ -303,12 +303,8 @@ def test_delete_api_key_removes_protected_and_legacy_values():
 
     assert not asyncio.run(storage.has_api_key())
     assert page.client_storage.values["gemini_model"] == "gemini-test-model"
-    assert page.client_storage.values["prompt_templates"] == {
-        "test": {"instruction": "keep"}
-    }
-    assert page.client_storage.values["generation_history"] == [
-        {"url": "https://example.com"}
-    ]
+    assert page.client_storage.values["prompt_templates"] == {"test": {"instruction": "keep"}}
+    assert page.client_storage.values["generation_history"] == [{"url": "https://example.com"}]
 
 
 def test_api_key_persistence_preference_defaults_true_and_round_trips():

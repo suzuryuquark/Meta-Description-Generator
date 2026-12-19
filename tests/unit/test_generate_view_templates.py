@@ -7,6 +7,7 @@ import pytest
 
 from models.gemini_errors import GeminiAPIError
 from models.generation import DEFAULT_GEMINI_MODEL, DEFAULT_OUTPUT_LANGUAGE, GeminiModelInfo
+from services.storage_service import SettingsStorageError
 from ui.generate_view import GenerateView
 
 
@@ -17,15 +18,21 @@ class FakeStorage:
         self.saved_model = saved_model
         self.saved_api_key = ""
         self.api_key_persistence_enabled = True
+        self.api_key_error = None
+        self.deleted_api_key = False
 
     async def get_api_key(self):
+        if self.api_key_error is not None:
+            raise self.api_key_error
         return self.saved_api_key
 
     async def save_api_key(self, api_key):
         self.saved_api_key = api_key
+        self.deleted_api_key = False
 
     async def delete_api_key(self):
         self.saved_api_key = ""
+        self.deleted_api_key = True
 
     async def has_api_key(self):
         return bool(self.saved_api_key)
@@ -93,6 +100,7 @@ def test_api_key_security_guidance_is_visible():
     assert "利用量・請求アラート" in note
     assert "利用停止を保証しません" in note
     assert "共用PCでは保存をオフ" in note
+    assert "保存ボタンで反映" in note
 
 
 def test_save_api_key_uses_encrypted_persistence_selection():
@@ -133,6 +141,46 @@ def test_session_only_api_key_removes_persisted_value_but_keeps_input():
     assert storage.api_key_persistence_enabled is False
     assert view.api_key_input.value == "session-dummy-key"
     assert messages == ["APIキーは保存せず、このセッションだけで使用します"]
+
+
+def test_key_read_failure_keeps_default_save_choice_and_reentry_encrypts():
+    storage = FakeStorage({})
+    storage.api_key_error = SettingsStorageError(
+        "保存済みAPIキーを復号できません。入力し直して保存してください"
+    )
+    view = make_view(storage)
+    errors = []
+
+    async def show_error(message):
+        errors.append(message)
+
+    view.show_error = show_error
+
+    asyncio.run(view.initialize())
+
+    assert view.api_key_input.value == ""
+    assert view.persist_api_key_checkbox.value is True
+    assert errors == ["保存済みAPIキーを復号できません。入力し直して保存してください"]
+
+    storage.api_key_error = None
+    view.api_key_input.value = "replacement-dummy-key"
+    asyncio.run(view.save_api_key_click(None))
+
+    assert storage.saved_api_key == "replacement-dummy-key"
+    assert storage.api_key_persistence_enabled is True
+    assert storage.deleted_api_key is False
+
+
+def test_key_read_failure_preserves_explicit_session_only_choice():
+    storage = FakeStorage({})
+    storage.api_key_persistence_enabled = False
+    storage.api_key_error = SettingsStorageError("保存済みAPIキーを復号できません")
+    view = make_view(storage)
+
+    asyncio.run(view.initialize())
+
+    assert view.api_key_input.value == ""
+    assert view.persist_api_key_checkbox.value is False
 
 
 def test_initialize_restores_cached_model_options_and_selection():

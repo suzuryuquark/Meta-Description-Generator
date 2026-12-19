@@ -78,7 +78,7 @@ class GenerateView(ft.Container):
         self.api_key_security_note = ft.Text(
             "このアプリ専用のキーを使用し、Google AI StudioでGemini APIのみに制限して、"
             "利用量・請求アラートを設定してください。アラートは利用停止を保証しません。"
-            "共用PCでは保存をオフにしてください。",
+            "共用PCでは保存をオフにしてください。保存方法の変更は保存ボタンで反映されます。",
             size=12,
             color=ft.Colors.GREY_700,
         )
@@ -226,20 +226,21 @@ class GenerateView(ft.Container):
             scroll=ft.ScrollMode.AUTO,
         )
 
-    async def initialize(self, *, load_api_key: bool = True) -> None:
+    async def initialize(self) -> None:
+        self.api_key_input.value = ""
+        self.persist_api_key_checkbox.value = True
         try:
-            if load_api_key:
-                self.api_key_input.value = await self.storage.get_api_key() or ""
-                has_saved_key = await self.storage.has_api_key()
-                self.persist_api_key_checkbox.value = (
-                    True if has_saved_key else await self.storage.get_api_key_persistence_enabled()
-                )
-            else:
-                self.api_key_input.value = ""
-                self.persist_api_key_checkbox.value = False
+            self.persist_api_key_checkbox.value = (
+                await self.storage.get_api_key_persistence_enabled()
+            )
         except SettingsStorageError as exc:
-            self.api_key_input.value = ""
-            self.persist_api_key_checkbox.value = False
+            await self.show_error(str(exc))
+        try:
+            api_key = await self.storage.get_api_key() or ""
+            self.api_key_input.value = api_key
+            if api_key:
+                self.persist_api_key_checkbox.value = True
+        except SettingsStorageError as exc:
             await self.show_error(str(exc))
         saved_model = await self.storage.get_gemini_model()
         self.model_dropdown.value = saved_model
@@ -371,7 +372,10 @@ class GenerateView(ft.Container):
         dialog = ft.AlertDialog(
             modal=True,
             title=ft.Text("保存済みAPIキーを削除しますか？"),
-            content=ft.Text("入力欄のキーも消去します。生成履歴や他の設定は削除しません。"),
+            content=ft.Text(
+                "入力欄のキーも消去します。生成履歴や他の設定は削除しません。"
+                "実行中の生成は、開始時に読み込んだキーで継続します。"
+            ),
             actions=[
                 ft.TextButton("キャンセル", on_click=lambda _: self.page.close(dialog)),
                 ft.TextButton("削除", on_click=confirm_delete),
