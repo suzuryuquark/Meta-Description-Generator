@@ -20,6 +20,15 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $projectRoot
 $expectedDisplayName = 'AI Meta Description Generator'
+# Flutter stores settings under %APPDATA%\<CompanyName>\<ProductName>.
+# These must stay as in v1.5.2, or upgrades lose history, templates and keys.
+$expectedProductName = 'Meta Description Generator'
+$expectedCompanyName = 'suzuryuquark'
+
+& $BuildPython 'scripts/check_secret_patterns.py' '.'
+if ($LASTEXITCODE -ne 0) {
+    throw 'Source secret-pattern validation failed.'
+}
 
 $resolvedProject = (Resolve-Path $projectRoot).Path.TrimEnd([IO.Path]::DirectorySeparatorChar)
 $environmentPath = [IO.Path]::GetFullPath((Join-Path $projectRoot $BuildEnvironment))
@@ -59,7 +68,8 @@ $packArguments = @(
     'pack', 'main.py',
     '-n', 'MetaDescriptionGenerator',
     '-i', $iconPath,
-    '--product-name', $expectedDisplayName,
+    '--product-name', $expectedProductName,
+    '--company-name', $expectedCompanyName,
     '--file-description', $expectedDisplayName,
     '--product-version', $Version,
     '--file-version', "$Version.0",
@@ -126,6 +136,11 @@ if ($LASTEXITCODE -ne 0) {
     throw 'Release package validation failed.'
 }
 
+& $buildEnvironmentPython 'scripts/check_secret_patterns.py' '--pyinstaller-archive' $executablePath
+if ($LASTEXITCODE -ne 0) {
+    throw 'Packaged secret-pattern validation failed.'
+}
+
 $shutdownCheckScript = Join-Path $projectRoot 'scripts\check_packaged_shutdown.ps1'
 & powershell -NoProfile -ExecutionPolicy Bypass -File $shutdownCheckScript `
     -ExecutablePath $executablePath
@@ -147,8 +162,11 @@ if ($versionInfo.ProductVersion -ne $Version) {
 if ($versionInfo.FileVersion -ne "$Version.0") {
     throw "Unexpected FileVersion: $($versionInfo.FileVersion)"
 }
-if ($versionInfo.ProductName -ne $expectedDisplayName) {
+if ($versionInfo.ProductName -ne $expectedProductName) {
     throw "Unexpected ProductName: $($versionInfo.ProductName)"
+}
+if ($versionInfo.CompanyName -ne $expectedCompanyName) {
+    throw "Unexpected CompanyName: $($versionInfo.CompanyName)"
 }
 if ($versionInfo.FileDescription -ne $expectedDisplayName) {
     throw "Unexpected FileDescription: $($versionInfo.FileDescription)"
@@ -159,5 +177,6 @@ Write-Host "Optimization profile: $OptimizationProfile"
 Write-Host "ProductVersion: $($versionInfo.ProductVersion)"
 Write-Host "FileVersion: $($versionInfo.FileVersion)"
 Write-Host "ProductName: $($versionInfo.ProductName)"
+Write-Host "CompanyName: $($versionInfo.CompanyName)"
 Write-Host "FileDescription: $($versionInfo.FileDescription)"
 Write-Host "SHA256: $($hash.Hash)"
