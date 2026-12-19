@@ -65,3 +65,6 @@ venv.bak/
 !packaging/windows_release.spec
 seo_ai_icon_*.png
 create_shortcut.ps1
+
+# Internal v1.5.3 review and acceptance records (not published)
+docs/v1_5_3/
